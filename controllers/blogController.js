@@ -1,37 +1,76 @@
+const mongoose = require('mongoose')
 const Blog = require('../models/Blog')
+const User = require('../models/User')
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id)
+
+const getAllBlogs = async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1)
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20))
+    const skip = (page - 1) * limit
+
+    const [blogs, total] = await Promise.all([
+      Blog.find()
+        .populate('author', 'username email')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      Blog.countDocuments()
+    ])
+
+    res.json({
+      blogs,
+      pagination: {
+        page,
+        limit,
+        total,
+        pages: Math.ceil(total / limit)
+      }
+    })
+  } catch (error) {
+    res.status(500).json({ message: error.message })
+  }
+}
 
 const getUserBlogs = async (req, res) => {
   try {
     const blogs = await Blog.find({ author: req.userId }).sort({ createdAt: -1 })
     res.json(blogs)
   } catch (error) {
-    res.status(400).json({ message: error.message })
+    res.status(500).json({ message: error.message })
   }
 }
 
 const getBlogById = async (req, res) => {
   try {
-    const blog = await Blog.findById(req.params.id).populate('author', 'username email')
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid blog ID' })
+    }
 
+    const blog = await Blog.findById(req.params.id).populate('author', 'username email')
     if (!blog) {
       return res.status(404).json({ message: 'Blog not found' })
     }
 
     res.json(blog)
   } catch (error) {
-    res.status(400).json({ message: error.message })
+    res.status(500).json({ message: error.message })
   }
 }
 
 const searchBlogs = async (req, res) => {
   try {
     const { query } = req.query
-    if (!query || !query.trim()) return res.json([])
+    if (typeof query !== 'string' || !query.trim()) {
+      return res.json([])
+    }
 
-    const User = require('../models/User')
-    const regex = { $regex: query, $options: 'i' }
+    const safePattern = escapeRegex(query.trim())
+    const regex = { $regex: safePattern, $options: 'i' }
 
-    // Search by title/content OR by author username
     const users = await User.find({ username: regex }).select('_id')
     const userIds = users.map(u => u._id)
 
@@ -47,19 +86,26 @@ const searchBlogs = async (req, res) => {
 
     res.json(blogs)
   } catch (error) {
-    res.status(400).json({ message: error.message })
+    res.status(500).json({ message: error.message })
   }
 }
 
 const createBlog = async (req, res) => {
   try {
-    const { title, content } = req.body
+    const { title, content } = req.body || {}
+    if (typeof title !== 'string' || !title.trim()) {
+      return res.status(400).json({ message: 'Blog title is required' })
+    }
+    if (typeof content !== 'string' || !content.trim()) {
+      return res.status(400).json({ message: 'Blog content is required' })
+    }
+
     const blog = new Blog({
-      title,
-      content,
+      title: title.trim(),
+      content: content.trim(),
       author: req.userId
     })
-    
+
     await blog.save()
     res.status(201).json(blog)
   } catch (error) {
@@ -69,13 +115,24 @@ const createBlog = async (req, res) => {
 
 const updateBlog = async (req, res) => {
   try {
-    const { title, content } = req.body
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid blog ID' })
+    }
+
+    const { title, content } = req.body || {}
+    if (typeof title !== 'string' || !title.trim()) {
+      return res.status(400).json({ message: 'Blog title is required' })
+    }
+    if (typeof content !== 'string' || !content.trim()) {
+      return res.status(400).json({ message: 'Blog content is required' })
+    }
+
     const blog = await Blog.findOneAndUpdate(
       { _id: req.params.id, author: req.userId },
-      { title, content, lastUpdated: new Date() },
-      { new: true }
+      { title: title.trim(), content: content.trim(), lastUpdated: new Date() },
+      { new: true, runValidators: true }
     )
-    
+
     if (!blog) return res.status(404).json({ message: 'Blog not found' })
     res.json(blog)
   } catch (error) {
@@ -85,91 +142,94 @@ const updateBlog = async (req, res) => {
 
 const deleteBlog = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid blog ID' })
+    }
+
     const blog = await Blog.findOneAndDelete({ _id: req.params.id, author: req.userId })
     if (!blog) return res.status(404).json({ message: 'Blog not found' })
     res.json({ message: 'Blog deleted' })
   } catch (error) {
-    res.status(400).json({ message: error.message })
+    res.status(500).json({ message: error.message })
   }
 }
 
 const getStats = async (req, res) => {
   try {
-    const userBlogCount = await Blog.countDocuments({ author: req.userId })
-    const totalBlogs = await Blog.countDocuments()
-    
+    const [totalBlogs, userBlogs] = await Promise.all([
+      Blog.countDocuments(),
+      req.userId ? Blog.countDocuments({ author: req.userId }) : Promise.resolve(0)
+    ])
+
     res.json({
-      userBlogs: userBlogCount,
+      userBlogs,
       totalBlogs
     })
   } catch (error) {
-    res.status(400).json({ message: error.message })
+    res.status(500).json({ message: error.message })
   }
 }
 
 const getAuthors = async (req, res) => {
   try {
-    const User = require('../models/User')
-    
-    // Get all blogs with author info, then group by author
-    const blogsWithAuthors = await Blog.find()
-      .populate('author', 'username dob')
-      .sort({ createdAt: -1 })
-    
-    // Group blogs by author and get latest blog date
-    const authorMap = new Map()
-    
-    blogsWithAuthors.forEach(blog => {
-      if (blog.author) {
-        const authorId = blog.author._id.toString()
-        if (!authorMap.has(authorId)) {
-          authorMap.set(authorId, {
-            username: blog.author.username,
-            dob: blog.author.dob,
-            latestBlogDate: blog.createdAt,
-            blogCount: 1
-          })
-        } else {
-          const existing = authorMap.get(authorId)
-          existing.blogCount += 1
-          if (blog.createdAt > existing.latestBlogDate) {
-            existing.latestBlogDate = blog.createdAt
+    const aggregated = await Blog.aggregate([
+      {
+        $group: {
+          _id: '$author',
+          latestBlogDate: { $max: '$createdAt' },
+          blogCount: { $sum: 1 }
+        }
+      },
+      { $sort: { latestBlogDate: -1 } },
+      { $limit: 5 },
+      {
+        $lookup: {
+          from: 'users',
+          localField: '_id',
+          foreignField: '_id',
+          as: 'authorInfo'
+        }
+      },
+      { $unwind: '$authorInfo' }
+    ])
+
+    const today = new Date()
+    const authorsWithAge = aggregated.map((entry) => {
+      let age = null
+      if (entry.authorInfo.dob) {
+        const birthDate = new Date(entry.authorInfo.dob)
+        if (!Number.isNaN(birthDate.getTime())) {
+          age = today.getFullYear() - birthDate.getFullYear()
+          const monthDiff = today.getMonth() - birthDate.getMonth()
+          if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birthDate.getDate())) {
+            age--
           }
         }
       }
-    })
-    
-    // Convert to array and sort by latest blog date
-    const authorsArray = Array.from(authorMap.values())
-      .sort((a, b) => new Date(b.latestBlogDate) - new Date(a.latestBlogDate))
-      .slice(0, 5)
-    
-    // Calculate ages
-    const authorsWithAge = authorsArray.map(author => {
-      let age = null
-      if (author.dob) {
-        const birthDate = new Date(author.dob)
-        const today = new Date()
-        age = today.getFullYear() - birthDate.getFullYear()
-        const monthDiff = today.getMonth() - birthDate.getMonth()
-        if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birthDate.getDate())) {
-          age--
-        }
-      }
-      
+
       return {
-        username: author.username,
-        age: age,
-        latestBlogDate: author.latestBlogDate,
-        blogCount: author.blogCount
+        username: entry.authorInfo.username,
+        age,
+        latestBlogDate: entry.latestBlogDate,
+        blogCount: entry.blogCount
       }
     })
-    
+
     res.json(authorsWithAge)
   } catch (error) {
     console.error('Authors endpoint error:', error)
-    res.status(400).json({ message: error.message })
+    res.status(500).json({ message: error.message })
   }
 }
 
-module.exports = { getUserBlogs, getBlogById, createBlog, updateBlog, deleteBlog, getStats, searchBlogs, getAuthors }
+module.exports = {
+  getAllBlogs,
+  getUserBlogs,
+  getBlogById,
+  createBlog,
+  updateBlog,
+  deleteBlog,
+  getStats,
+  searchBlogs,
+  getAuthors
+}
