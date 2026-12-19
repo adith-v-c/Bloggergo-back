@@ -27,7 +27,8 @@ const defaultOrigins = [
   'http://127.0.0.1:5173',
   'http://localhost:5175',
   'http://127.0.0.1:5175',
-  'https://bloggergo-front.vercel.app'
+  'https://bloggergo-front.vercel.app',
+  'https://blogging.adithvc.online'
 ]
 const envOrigins = (process.env.CORS_ORIGINS || process.env.FRONTEND_URL || '')
   .split(',')
